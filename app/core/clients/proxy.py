@@ -702,10 +702,11 @@ async def compact_responses(
         account_id,
         accept="application/json",
     )
+    compact_read_timeout = max(60.0, settings.stream_idle_timeout_seconds)
     timeout = aiohttp.ClientTimeout(
-        total=60,
+        total=compact_read_timeout,
         sock_connect=settings.upstream_connect_timeout_seconds,
-        sock_read=60,
+        sock_read=compact_read_timeout,
     )
 
     client_session = session or get_http_client().session
@@ -728,6 +729,12 @@ async def compact_responses(
                 raise ProxyResponseError(resp.status, error_payload)
             try:
                 data = await resp.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                message = str(exc) or "Request to upstream timed out"
+                raise ProxyResponseError(
+                    502,
+                    openai_error("upstream_unavailable", message),
+                ) from exc
             except Exception as exc:
                 raise ProxyResponseError(
                     502,
@@ -742,10 +749,11 @@ async def compact_responses(
             )
     except ProxyResponseError:
         raise
-    except aiohttp.ClientError as exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        message = str(exc) or "Request to upstream timed out"
         raise ProxyResponseError(
             502,
-            openai_error("upstream_unavailable", str(exc)),
+            openai_error("upstream_unavailable", message),
         ) from exc
 
 
