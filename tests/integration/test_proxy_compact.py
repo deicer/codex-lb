@@ -97,6 +97,41 @@ async def test_proxy_compact_success(async_client, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_proxy_compact_retries_transient_upstream_failures(async_client, monkeypatch):
+    email = "compact-retry@example.com"
+    raw_account_id = "acc_compact_retry"
+    auth_json = _make_auth_json(raw_account_id, email)
+    files = {"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    response = await async_client.post("/api/accounts/import", files=files)
+    assert response.status_code == 200
+
+    attempts = {"count": 0}
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ProxyResponseError(
+                502,
+                {
+                    "error": {
+                        "code": "upstream_unavailable",
+                        "message": "Response payload is not completed",
+                    }
+                },
+            )
+        return OpenAIResponsePayload.model_validate({"status": "completed", "output": []})
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+
+    payload = {"model": "gpt-5.1", "instructions": "hi", "input": []}
+    response = await async_client.post("/backend-api/codex/responses/compact", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    assert attempts["count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_proxy_compact_headers_normalize_weekly_only_with_stale_secondary(async_client, monkeypatch):
     email = "compact-weekly@example.com"
     raw_account_id = "acc_compact_weekly"

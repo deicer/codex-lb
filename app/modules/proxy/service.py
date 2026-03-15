@@ -103,70 +103,88 @@ class ProxyService:
         sticky_threads_enabled = settings.sticky_threads_enabled
         routing_strategy = getattr(settings, "routing_strategy", "usage_weighted")
         sticky_key = _sticky_key_from_compact_payload(payload) if sticky_threads_enabled else None
-        selection = await self._load_balancer.select_account(
-            sticky_key=sticky_key,
-            reallocate_sticky=sticky_key is not None,
-            prefer_earlier_reset_accounts=prefer_earlier_reset,
-            routing_strategy=routing_strategy,
-            model=payload.model,
-        )
-        account = selection.account
-        if not account:
-            raise ProxyResponseError(
-                503,
-                openai_error("no_accounts", selection.error_message or "No active accounts available"),
-            )
-        account = await self._ensure_fresh(account)
-        account_id = _header_account_id(account.chatgpt_account_id)
+        max_attempts = 3
+        last_exc: ProxyResponseError | None = None
 
         async def _call_compact(target: Account) -> OpenAIResponsePayload:
             access_token = self._encryptor.decrypt(target.access_token_encrypted)
+            account_id = _header_account_id(target.chatgpt_account_id)
             return await core_compact_responses(payload, filtered, access_token, account_id)
 
         try:
-            response = await _call_compact(account)
+            for attempt in range(max_attempts):
+                selection = await self._load_balancer.select_account(
+                    sticky_key=sticky_key,
+                    reallocate_sticky=sticky_key is not None,
+                    prefer_earlier_reset_accounts=prefer_earlier_reset,
+                    routing_strategy=routing_strategy,
+                    model=payload.model,
+                )
+                account = selection.account
+                if not account:
+                    if last_exc is not None:
+                        raise last_exc
+                    raise ProxyResponseError(
+                        503,
+                        openai_error("no_accounts", selection.error_message or "No active accounts available"),
+                    )
+
+                try:
+                    account = await self._ensure_fresh(account)
+                    response = await _call_compact(account)
+                    await self._settle_compact_api_key_usage(
+                        api_key=api_key,
+                        api_key_reservation=api_key_reservation,
+                        response=response,
+                    )
+                    return response
+                except ProxyResponseError as exc:
+                    if exc.status_code == 401:
+                        try:
+                            account = await self._ensure_fresh(account, force=True)
+                        except RefreshError as refresh_exc:
+                            if refresh_exc.is_permanent:
+                                await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                            last_exc = exc
+                            continue
+                        try:
+                            response = await _call_compact(account)
+                            await self._settle_compact_api_key_usage(
+                                api_key=api_key,
+                                api_key_reservation=api_key_reservation,
+                                response=response,
+                            )
+                            return response
+                        except ProxyResponseError as retry_exc:
+                            await self._handle_proxy_error(account, retry_exc)
+                            last_exc = retry_exc
+                            if _should_retry_compact_error(retry_exc) and attempt < max_attempts - 1:
+                                continue
+                            raise retry_exc
+
+                    await self._handle_proxy_error(account, exc)
+                    last_exc = exc
+                    if _should_retry_compact_error(exc) and attempt < max_attempts - 1:
+                        continue
+                    raise exc
+                except RefreshError as refresh_exc:
+                    if refresh_exc.is_permanent:
+                        await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                    continue
+
+            if last_exc is not None:
+                raise last_exc
+            raise ProxyResponseError(
+                503,
+                openai_error("no_accounts", "No active accounts available"),
+            )
+        except ProxyResponseError:
             await self._settle_compact_api_key_usage(
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,
-                response=response,
+                response=None,
             )
-            return response
-        except ProxyResponseError as exc:
-            if exc.status_code != 401:
-                await self._settle_compact_api_key_usage(
-                    api_key=api_key,
-                    api_key_reservation=api_key_reservation,
-                    response=None,
-                )
-                await self._handle_proxy_error(account, exc)
-                raise
-            try:
-                account = await self._ensure_fresh(account, force=True)
-            except RefreshError as refresh_exc:
-                if refresh_exc.is_permanent:
-                    await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
-                await self._settle_compact_api_key_usage(
-                    api_key=api_key,
-                    api_key_reservation=api_key_reservation,
-                    response=None,
-                )
-                raise exc
-            try:
-                response = await _call_compact(account)
-                await self._settle_compact_api_key_usage(
-                    api_key=api_key,
-                    api_key_reservation=api_key_reservation,
-                    response=response,
-                )
-                return response
-            except ProxyResponseError as exc:
-                await self._settle_compact_api_key_usage(
-                    api_key=api_key,
-                    api_key_reservation=api_key_reservation,
-                    response=None,
-                )
-                await self._handle_proxy_error(account, exc)
-                raise
+            raise
 
     async def transcribe(
         self,
@@ -934,3 +952,11 @@ def _sticky_key_from_compact_payload(payload: ResponsesCompactRequest) -> str | 
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def _should_retry_compact_error(exc: ProxyResponseError) -> bool:
+    if exc.status_code >= 500:
+        return True
+    error = _parse_openai_error(exc.payload)
+    code = _normalize_error_code(error.code if error else None, error.type if error else None)
+    return code in {"upstream_unavailable", "upstream_error"}
