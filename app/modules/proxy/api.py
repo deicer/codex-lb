@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
+from typing import cast
 
-from fastapi import APIRouter, Body, Depends, File, Form, Request, Response, Security, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Request, Response, Security, UploadFile, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
@@ -11,15 +13,19 @@ from app.core.auth.dependencies import (
     set_openai_error_format,
     validate_codex_usage_identity,
     validate_proxy_api_key,
+    validate_proxy_api_key_authorization,
 )
 from app.core.clients.proxy import ProxyResponseError
+from app.core.config.settings import get_settings
 from app.core.errors import OpenAIErrorEnvelope, openai_error
-from app.core.exceptions import ProxyAuthError, ProxyModelNotAllowed, ProxyRateLimitError
+from app.core.exceptions import ProxyAuthError, ProxyRateLimitError
+from app.core.middleware.api_firewall import _parse_trusted_proxy_networks, resolve_connection_client_ip
 from app.core.openai.chat_requests import ChatCompletionsRequest
 from app.core.openai.chat_responses import ChatCompletionResult, collect_chat_completion, stream_chat_chunks
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import UpstreamModel, get_model_registry, is_public_model
 from app.core.openai.models import (
+    CompactResponseResult,
     OpenAIError,
     OpenAIResponsePayload,
     OpenAIResponseResult,
@@ -30,10 +36,12 @@ from app.core.openai.models import (
 from app.core.openai.parsing import parse_response_payload
 from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
+from app.core.runtime_logging import log_error_response
 from app.core.types import JsonValue
+from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.sse import parse_sse_data_json
 from app.db.session import get_background_session
-from app.dependencies import ProxyContext, get_proxy_context
+from app.dependencies import ProxyContext, get_proxy_context, get_proxy_websocket_context
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyData,
@@ -41,6 +49,15 @@ from app.modules.api_keys.service import (
     ApiKeyRateLimitExceededError,
     ApiKeysService,
     ApiKeyUsageReservationData,
+)
+from app.modules.firewall.repository import FirewallRepository
+from app.modules.firewall.service import FirewallRepositoryPort, FirewallService
+from app.modules.proxy import service as proxy_service_module
+from app.modules.proxy.request_policy import (
+    apply_api_key_enforcement,
+    openai_invalid_payload_error,
+    openai_validation_error,
+    validate_model_access,
 )
 from app.modules.proxy.schemas import (
     ModelListItem,
@@ -50,15 +67,25 @@ from app.modules.proxy.schemas import (
     ReasoningLevelSchema,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(
     prefix="/backend-api/codex",
     tags=["proxy"],
     dependencies=[Security(validate_proxy_api_key), Depends(set_openai_error_format)],
 )
+ws_router = APIRouter(
+    prefix="/backend-api/codex",
+    tags=["proxy"],
+)
 v1_router = APIRouter(
     prefix="/v1",
     tags=["proxy"],
     dependencies=[Security(validate_proxy_api_key), Depends(set_openai_error_format)],
+)
+v1_ws_router = APIRouter(
+    prefix="/v1",
+    tags=["proxy"],
 )
 usage_router = APIRouter(
     tags=["proxy"],
@@ -71,6 +98,12 @@ transcribe_router = APIRouter(
 )
 
 _TRANSCRIPTION_MODEL = "gpt-4o-transcribe"
+_UNAVAILABLE_SELECTION_ERROR_CODES = {
+    "no_accounts",
+    "no_plan_support_for_model",
+    "additional_quota_data_unavailable",
+    "no_additional_quota_eligible_accounts",
+}
 
 
 @router.post(
@@ -91,7 +124,37 @@ async def responses(
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    return await _stream_responses(request, payload, context, api_key)
+    return await _stream_responses(
+        request,
+        payload,
+        context,
+        api_key,
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        prefer_http_bridge=True,
+    )
+
+
+@ws_router.websocket("/responses")
+async def responses_websocket(
+    websocket: WebSocket,
+    context: ProxyContext = Depends(get_proxy_websocket_context),
+) -> None:
+    api_key, denial = await _validate_proxy_websocket_request(websocket)
+    if denial is not None:
+        await websocket.send_denial_response(denial)
+        return
+    turn_state = proxy_service_module.ensure_downstream_turn_state(websocket.headers)
+    await websocket.accept(headers=proxy_service_module.build_downstream_turn_state_accept_headers(turn_state))
+    forwarded_headers = dict(websocket.headers)
+    forwarded_headers.setdefault("x-codex-turn-state", turn_state)
+    await context.service.proxy_responses_websocket(
+        websocket,
+        forwarded_headers,
+        codex_session_affinity=True,
+        openai_cache_affinity=True,
+        api_key=api_key,
+    )
 
 
 @v1_router.post(
@@ -116,14 +179,52 @@ async def v1_responses(
     try:
         responses_payload = payload.to_responses_request()
     except ClientPayloadError as exc:
-        error = _openai_invalid_payload_error(exc.param)
-        return JSONResponse(status_code=400, content=error)
+        error = openai_invalid_payload_error(exc.param)
+        return _logged_error_json_response(request, 400, error)
     except ValidationError as exc:
-        error = _openai_validation_error(exc)
-        return JSONResponse(status_code=400, content=error)
+        error = openai_validation_error(exc)
+        return _logged_error_json_response(request, 400, error)
     if responses_payload.stream:
-        return await _stream_responses(request, responses_payload, context, api_key)
-    return await _collect_responses(request, responses_payload, context, api_key)
+        return await _stream_responses(
+            request,
+            responses_payload,
+            context,
+            api_key,
+            codex_session_affinity=False,
+            openai_cache_affinity=True,
+            prefer_http_bridge=True,
+        )
+    return await _collect_responses(
+        request,
+        responses_payload,
+        context,
+        api_key,
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+        prefer_http_bridge=True,
+    )
+
+
+@v1_ws_router.websocket("/responses")
+async def v1_responses_websocket(
+    websocket: WebSocket,
+    context: ProxyContext = Depends(get_proxy_websocket_context),
+) -> None:
+    api_key, denial = await _validate_proxy_websocket_request(websocket)
+    if denial is not None:
+        await websocket.send_denial_response(denial)
+        return
+    turn_state = proxy_service_module.ensure_downstream_turn_state(websocket.headers)
+    await websocket.accept(headers=proxy_service_module.build_downstream_turn_state_accept_headers(turn_state))
+    forwarded_headers = dict(websocket.headers)
+    forwarded_headers.setdefault("x-codex-turn-state", turn_state)
+    await context.service.proxy_responses_websocket(
+        websocket,
+        forwarded_headers,
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+        api_key=api_key,
+    )
 
 
 @router.get("/models", response_model=ModelListResponse)
@@ -167,7 +268,8 @@ async def v1_audio_transcriptions(
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> JSONResponse:
     if model != _TRANSCRIPTION_MODEL:
-        return JSONResponse(
+        return _logged_error_json_response(
+            request,
             status_code=400,
             content=_openai_invalid_transcription_model_error(model),
         )
@@ -181,9 +283,16 @@ async def v1_audio_transcriptions(
 
 
 async def _build_models_response(api_key: ApiKeyData | None) -> Response:
-    reservation = await _enforce_request_limits(api_key, request_model=None)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=None,
+        request_service_tier=None,
+    )
 
     allowed_models = set(api_key.allowed_models) if api_key and api_key.allowed_models else None
+    if api_key and api_key.enforced_model:
+        forced = {api_key.enforced_model}
+        allowed_models = forced if allowed_models is None else (allowed_models & forced)
     created = int(time.time())
 
     registry = get_model_registry()
@@ -250,23 +359,31 @@ async def v1_chat_completions(
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    _validate_model_access(api_key, payload.model)
+    effective_model = _effective_model_for_api_key(api_key, payload.model)
+    validate_model_access(api_key, effective_model)
 
     rate_limit_headers = await context.service.rate_limit_headers()
     try:
         responses_payload = payload.to_responses_request()
     except ClientPayloadError as exc:
-        error = _openai_invalid_payload_error(exc.param)
-        return JSONResponse(status_code=400, content=error, headers=rate_limit_headers)
+        error = openai_invalid_payload_error(exc.param)
+        return _logged_error_json_response(request, 400, error, headers=rate_limit_headers)
     except ValidationError as exc:
-        error = _openai_validation_error(exc)
-        return JSONResponse(status_code=400, content=error, headers=rate_limit_headers)
-    reservation = await _enforce_request_limits(api_key, request_model=payload.model)
+        error = openai_validation_error(exc)
+        return _logged_error_json_response(request, 400, error, headers=rate_limit_headers)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=effective_model,
+        request_service_tier=responses_payload.service_tier,
+    )
     responses_payload.stream = True
+    apply_api_key_enforcement(responses_payload, api_key)
     stream = context.service.stream_responses(
         responses_payload,
         request.headers,
+        codex_session_affinity=False,
         propagate_http_errors=True,
+        openai_cache_affinity=True,
         api_key=api_key,
         api_key_reservation=reservation,
         suppress_text_done_events=True,
@@ -276,26 +393,27 @@ async def v1_chat_completions(
     except StopAsyncIteration:
         first = None
     except ProxyResponseError as exc:
-        return JSONResponse(status_code=exc.status_code, content=exc.payload, headers=rate_limit_headers)
+        return _logged_error_json_response(request, exc.status_code, exc.payload, headers=rate_limit_headers)
 
     stream_with_first = _prepend_first(first, stream)
     if payload.stream:
         stream_options = payload.stream_options
         include_usage = bool(stream_options and stream_options.include_usage)
         return StreamingResponse(
-            stream_chat_chunks(stream_with_first, model=payload.model, include_usage=include_usage),
+            stream_chat_chunks(stream_with_first, model=responses_payload.model, include_usage=include_usage),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", **rate_limit_headers},
         )
 
-    result = await collect_chat_completion(stream_with_first, model=payload.model)
+    result = await collect_chat_completion(stream_with_first, model=responses_payload.model)
     if isinstance(result, OpenAIErrorEnvelopeModel):
         error = result.error
         code = error.code if error else None
-        status_code = 503 if code == "no_accounts" else 502
-        return JSONResponse(
+        status_code = 503 if code in _UNAVAILABLE_SELECTION_ERROR_CODES else 502
+        return _logged_error_json_response(
+            request,
+            status_code,
             content=result.model_dump(mode="json", exclude_none=True),
-            status_code=status_code,
             headers=rate_limit_headers,
         )
     return JSONResponse(
@@ -311,21 +429,53 @@ async def _stream_responses(
     context: ProxyContext,
     api_key: ApiKeyData | None,
     *,
+    codex_session_affinity: bool = False,
+    openai_cache_affinity: bool = False,
     suppress_text_done_events: bool = False,
+    prefer_http_bridge: bool = False,
 ) -> Response:
-    _validate_model_access(api_key, payload.model)
-    reservation = await _enforce_request_limits(api_key, request_model=payload.model)
+    apply_api_key_enforcement(payload, api_key)
+    validate_model_access(api_key, payload.model)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=payload.model,
+        request_service_tier=payload.service_tier,
+    )
 
     rate_limit_headers = await context.service.rate_limit_headers()
-    payload.stream = True
-    stream = context.service.stream_responses(
-        payload,
-        request.headers,
-        propagate_http_errors=True,
-        api_key=api_key,
-        api_key_reservation=reservation,
-        suppress_text_done_events=suppress_text_done_events,
+    bridge_active = prefer_http_bridge and proxy_service_module.get_settings().http_responses_session_bridge_enabled
+    downstream_turn_state = (
+        proxy_service_module.ensure_http_downstream_turn_state(request.headers) if bridge_active else None
     )
+    turn_state_headers = (
+        proxy_service_module.build_downstream_turn_state_response_headers(downstream_turn_state)
+        if downstream_turn_state is not None
+        else {}
+    )
+    payload.stream = True
+    if prefer_http_bridge:
+        stream = context.service.stream_http_responses(
+            payload,
+            request.headers,
+            codex_session_affinity=codex_session_affinity,
+            propagate_http_errors=True,
+            openai_cache_affinity=openai_cache_affinity,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=suppress_text_done_events,
+            downstream_turn_state=downstream_turn_state,
+        )
+    else:
+        stream = context.service.stream_responses(
+            payload,
+            request.headers,
+            codex_session_affinity=codex_session_affinity,
+            propagate_http_errors=True,
+            openai_cache_affinity=openai_cache_affinity,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=suppress_text_done_events,
+        )
     try:
         first = await stream.__anext__()
     except StopAsyncIteration:
@@ -336,11 +486,16 @@ async def _stream_responses(
         )
     except ProxyResponseError as exc:
         await _release_reservation(reservation)
-        return JSONResponse(status_code=exc.status_code, content=exc.payload, headers=rate_limit_headers)
+        return _logged_error_json_response(
+            request,
+            exc.status_code,
+            exc.payload,
+            headers=rate_limit_headers,
+        )
     return StreamingResponse(
         _prepend_first(first, stream),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", **rate_limit_headers},
+        headers={"Cache-Control": "no-cache", **turn_state_headers, **rate_limit_headers},
     )
 
 
@@ -350,63 +505,100 @@ async def _collect_responses(
     context: ProxyContext,
     api_key: ApiKeyData | None,
     *,
+    codex_session_affinity: bool = False,
+    openai_cache_affinity: bool = False,
     suppress_text_done_events: bool = False,
+    prefer_http_bridge: bool = False,
 ) -> Response:
-    _validate_model_access(api_key, payload.model)
-    reservation = await _enforce_request_limits(api_key, request_model=payload.model)
+    apply_api_key_enforcement(payload, api_key)
+    validate_model_access(api_key, payload.model)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=payload.model,
+        request_service_tier=payload.service_tier,
+    )
 
     rate_limit_headers = await context.service.rate_limit_headers()
-    payload.stream = True
-    stream = context.service.stream_responses(
-        payload,
-        request.headers,
-        propagate_http_errors=True,
-        api_key=api_key,
-        api_key_reservation=reservation,
-        suppress_text_done_events=suppress_text_done_events,
+    bridge_active = prefer_http_bridge and proxy_service_module.get_settings().http_responses_session_bridge_enabled
+    downstream_turn_state = (
+        proxy_service_module.ensure_http_downstream_turn_state(request.headers) if bridge_active else None
     )
+    turn_state_headers = (
+        proxy_service_module.build_downstream_turn_state_response_headers(downstream_turn_state)
+        if downstream_turn_state is not None
+        else {}
+    )
+    payload.stream = True
+    if prefer_http_bridge:
+        stream = context.service.stream_http_responses(
+            payload,
+            request.headers,
+            codex_session_affinity=codex_session_affinity,
+            propagate_http_errors=True,
+            openai_cache_affinity=openai_cache_affinity,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=suppress_text_done_events,
+            downstream_turn_state=downstream_turn_state,
+        )
+    else:
+        stream = context.service.stream_responses(
+            payload,
+            request.headers,
+            codex_session_affinity=codex_session_affinity,
+            propagate_http_errors=True,
+            openai_cache_affinity=openai_cache_affinity,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=suppress_text_done_events,
+        )
     try:
         response_payload = await _collect_responses_payload(stream)
     except ProxyResponseError as exc:
         await _release_reservation(reservation)
         error = _parse_error_envelope(exc.payload)
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=error.model_dump(mode="json", exclude_none=True),
+        return _logged_error_json_response(
+            request,
+            exc.status_code,
+            error.model_dump(mode="json", exclude_none=True),
             headers=rate_limit_headers,
         )
     if isinstance(response_payload, OpenAIResponsePayload):
         if response_payload.status == "failed":
             error_payload = _error_envelope_from_response(response_payload.error)
             status_code = _status_for_error(error_payload.error)
-            return JSONResponse(
-                status_code=status_code,
-                content=error_payload.model_dump(mode="json", exclude_none=True),
-                headers=rate_limit_headers,
+            return _logged_error_json_response(
+                request,
+                status_code,
+                error_payload.model_dump(mode="json", exclude_none=True),
+                headers={**turn_state_headers, **rate_limit_headers},
             )
         return JSONResponse(
             content=response_payload.model_dump(mode="json", exclude_none=True),
-            headers=rate_limit_headers,
+            headers={**turn_state_headers, **rate_limit_headers},
         )
     status_code = _status_for_error(response_payload.error)
-    return JSONResponse(
-        status_code=status_code,
-        content=response_payload.model_dump(mode="json", exclude_none=True),
-        headers=rate_limit_headers,
+    return _logged_error_json_response(
+        request,
+        status_code,
+        response_payload.model_dump(mode="json", exclude_none=True),
+        headers={**turn_state_headers, **rate_limit_headers},
     )
 
 
-@router.post("/responses/compact", response_model=OpenAIResponseResult)
+@router.post("/responses/compact", response_model=CompactResponseResult)
 async def responses_compact(
     request: Request,
     payload: ResponsesCompactRequest = Body(...),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> JSONResponse:
-    return await _compact_responses(request, payload, context, api_key)
+    return await _compact_responses(
+        request, payload, context, api_key, codex_session_affinity=True, openai_cache_affinity=True
+    )
 
 
-@v1_router.post("/responses/compact", response_model=OpenAIResponseResult)
+@v1_router.post("/responses/compact", response_model=CompactResponseResult)
 async def v1_responses_compact(
     request: Request,
     payload: V1ResponsesCompactRequest = Body(...),
@@ -416,12 +608,19 @@ async def v1_responses_compact(
     try:
         compact_payload = payload.to_compact_request()
     except ClientPayloadError as exc:
-        error = _openai_invalid_payload_error(exc.param)
-        return JSONResponse(status_code=400, content=error)
+        error = openai_invalid_payload_error(exc.param)
+        return _logged_error_json_response(request, 400, error)
     except ValidationError as exc:
-        error = _openai_validation_error(exc)
-        return JSONResponse(status_code=400, content=error)
-    return await _compact_responses(request, compact_payload, context, api_key)
+        error = openai_validation_error(exc)
+        return _logged_error_json_response(request, 400, error)
+    return await _compact_responses(
+        request,
+        compact_payload,
+        context,
+        api_key,
+        codex_session_affinity=False,
+        openai_cache_affinity=True,
+    )
 
 
 async def _compact_responses(
@@ -429,15 +628,24 @@ async def _compact_responses(
     payload: ResponsesCompactRequest,
     context: ProxyContext,
     api_key: ApiKeyData | None,
+    codex_session_affinity: bool = False,
+    openai_cache_affinity: bool = False,
 ) -> JSONResponse:
-    _validate_model_access(api_key, payload.model)
-    reservation = await _enforce_request_limits(api_key, request_model=payload.model)
+    apply_api_key_enforcement(payload, api_key)
+    validate_model_access(api_key, payload.model)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=payload.model,
+        request_service_tier=_compact_request_service_tier(payload),
+    )
 
     rate_limit_headers = await context.service.rate_limit_headers()
     try:
         result = await context.service.compact_responses(
             payload,
             request.headers,
+            codex_session_affinity=codex_session_affinity,
+            openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=reservation,
         )
@@ -449,16 +657,18 @@ async def _compact_responses(
                 code="not_implemented",
             )
         )
-        return JSONResponse(
-            status_code=501,
-            content=error.model_dump(mode="json", exclude_none=True),
+        return _logged_error_json_response(
+            request,
+            501,
+            error.model_dump(mode="json", exclude_none=True),
             headers=rate_limit_headers,
         )
     except ProxyResponseError as exc:
         error = _parse_error_envelope(exc.payload)
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=error.model_dump(mode="json", exclude_none=True),
+        return _logged_error_json_response(
+            request,
+            exc.status_code,
+            error.model_dump(mode="json", exclude_none=True),
             headers=rate_limit_headers,
         )
     finally:
@@ -477,8 +687,12 @@ async def _transcribe_request(
     context: ProxyContext,
     api_key: ApiKeyData | None,
 ) -> JSONResponse:
-    _validate_model_access(api_key, _TRANSCRIPTION_MODEL)
-    reservation = await _enforce_request_limits(api_key, request_model=_TRANSCRIPTION_MODEL)
+    validate_model_access(api_key, _TRANSCRIPTION_MODEL)
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=_TRANSCRIPTION_MODEL,
+        request_service_tier=None,
+    )
     rate_limit_headers = await context.service.rate_limit_headers()
     try:
         audio_bytes = await file.read()
@@ -488,12 +702,14 @@ async def _transcribe_request(
             content_type=file.content_type,
             prompt=prompt,
             headers=request.headers,
+            api_key=api_key,
         )
     except ProxyResponseError as exc:
         error = _parse_error_envelope(exc.payload)
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=error.model_dump(mode="json", exclude_none=True),
+        return _logged_error_json_response(
+            request,
+            exc.status_code,
+            error.model_dump(mode="json", exclude_none=True),
             headers=rate_limit_headers,
         )
     finally:
@@ -521,10 +737,84 @@ def _parse_sse_payload(line: str) -> dict[str, JsonValue] | None:
     return parse_sse_data_json(line)
 
 
+def _logged_error_json_response(
+    request: Request,
+    status_code: int,
+    content: Mapping[str, JsonValue] | OpenAIErrorEnvelopeModel | OpenAIErrorEnvelope,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    code, message = _error_details_from_content(content)
+    log_error_response(
+        logger,
+        request,
+        status_code,
+        code,
+        message,
+        category="proxy_error_response",
+    )
+    return JSONResponse(status_code=status_code, content=content, headers=headers)
+
+
+def _error_details_from_content(
+    content: Mapping[str, JsonValue] | OpenAIErrorEnvelopeModel | OpenAIErrorEnvelope,
+) -> tuple[str | None, str | None]:
+    if isinstance(content, OpenAIErrorEnvelopeModel):
+        error = content.error
+        if error is None:
+            return None, None
+        return error.code, error.message
+    if not isinstance(content, Mapping):
+        return None, None
+    error = content.get("error")
+    if not is_json_mapping(error):
+        return None, None
+    error_mapping = cast(Mapping[str, JsonValue], error)
+    code = error_mapping.get("code")
+    message = error_mapping.get("message")
+    return code if isinstance(code, str) else None, message if isinstance(message, str) else None
+
+
+async def _validate_proxy_websocket_request(
+    websocket: WebSocket,
+) -> tuple[ApiKeyData | None, JSONResponse | None]:
+    denial = await _websocket_firewall_denial_response(websocket)
+    if denial is not None:
+        return None, denial
+    try:
+        api_key = await validate_proxy_api_key_authorization(websocket.headers.get("authorization"))
+    except ProxyAuthError as exc:
+        return None, JSONResponse(
+            status_code=exc.status_code,
+            content=openai_error(exc.code, exc.message, error_type=exc.error_type),
+        )
+    return api_key, None
+
+
+async def _websocket_firewall_denial_response(websocket: WebSocket) -> JSONResponse | None:
+    settings = get_settings()
+    client_ip = resolve_connection_client_ip(
+        websocket.headers,
+        websocket.client.host if websocket.client else None,
+        trust_proxy_headers=settings.firewall_trust_proxy_headers,
+        trusted_proxy_networks=_parse_trusted_proxy_networks(settings.firewall_trusted_proxy_cidrs),
+    )
+    async with get_background_session() as session:
+        repository = cast(FirewallRepositoryPort, FirewallRepository(session))
+        service = FirewallService(repository)
+        if await service.is_ip_allowed(client_ip):
+            return None
+    return JSONResponse(
+        status_code=403,
+        content=openai_error("ip_forbidden", "Access denied for client IP", error_type="access_error"),
+    )
+
+
 async def _enforce_request_limits(
     api_key: ApiKeyData | None,
     *,
     request_model: str | None,
+    request_service_tier: str | None,
 ) -> ApiKeyUsageReservationData | None:
     if api_key is None:
         return None
@@ -535,6 +825,7 @@ async def _enforce_request_limits(
             return await service.enforce_limits_for_request(
                 api_key.id,
                 request_model=request_model,
+                request_service_tier=request_service_tier,
             )
         except ApiKeyRateLimitExceededError as exc:
             message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."
@@ -551,46 +842,95 @@ async def _release_reservation(reservation: ApiKeyUsageReservationData | None) -
         await service.release_usage_reservation(reservation.reservation_id)
 
 
-def _validate_model_access(api_key: ApiKeyData | None, model: str | None) -> None:
-    if api_key is None:
-        return
-    allowed_models = api_key.allowed_models
-    if not allowed_models:
-        return
-    if model is None or model in allowed_models:
-        return
-    raise ProxyModelNotAllowed(f"This API key does not have access to model '{model}'")
+def _effective_model_for_api_key(api_key: ApiKeyData | None, requested_model: str) -> str:
+    if api_key is None or api_key.enforced_model is None:
+        return requested_model
+    return api_key.enforced_model
+
+
+def _compact_request_service_tier(payload: ResponsesCompactRequest) -> str | None:
+    if not payload.model_extra:
+        return None
+    value = payload.model_extra.get("service_tier")
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
 
 
 async def _collect_responses_payload(stream: AsyncIterator[str]) -> OpenAIResponseResult:
+    output_items: dict[int, dict[str, JsonValue]] = {}
+    terminal_result: OpenAIResponseResult | None = None
     async for line in stream:
         payload = _parse_sse_payload(line)
         if not payload:
             continue
         event_type = payload.get("type")
+        _collect_output_item_event(payload, output_items)
+        if terminal_result is not None:
+            continue
         if event_type == "error":
-            return _parse_event_error_envelope(payload)
+            terminal_result = _parse_event_error_envelope(payload)
+            continue
         if event_type == "response.failed":
             response = payload.get("response")
             if isinstance(response, dict):
                 error_value = response.get("error")
                 if isinstance(error_value, dict):
                     try:
-                        return OpenAIErrorEnvelopeModel.model_validate({"error": error_value})
+                        terminal_result = OpenAIErrorEnvelopeModel.model_validate({"error": error_value})
+                        continue
                     except ValidationError:
-                        return _default_error_envelope()
+                        terminal_result = _default_error_envelope()
+                        continue
                 parsed = parse_response_payload(response)
                 if parsed is not None and parsed.error is not None:
-                    return _error_envelope_from_response(parsed.error)
-            return _default_error_envelope()
+                    terminal_result = _error_envelope_from_response(parsed.error)
+                    continue
+            terminal_result = _default_error_envelope()
+            continue
         if event_type in ("response.completed", "response.incomplete"):
             response = payload.get("response")
             if isinstance(response, dict):
-                parsed = parse_response_payload(response)
+                parsed = parse_response_payload(_merge_collected_output_items(response, output_items))
                 if parsed is not None:
-                    return parsed
-            return _default_error_envelope()
+                    terminal_result = parsed
+                    continue
+            terminal_result = _default_error_envelope()
+
+    if terminal_result is not None:
+        return terminal_result
     return _default_error_envelope()
+
+
+def _collect_output_item_event(
+    payload: dict[str, JsonValue],
+    output_items: dict[int, dict[str, JsonValue]],
+) -> None:
+    event_type = payload.get("type")
+    if event_type not in ("response.output_item.added", "response.output_item.done"):
+        return
+    output_index = payload.get("output_index")
+    item = payload.get("item")
+    if not isinstance(output_index, int) or not isinstance(item, dict):
+        return
+    output_items[output_index] = dict(item)
+
+
+def _merge_collected_output_items(
+    response: Mapping[str, JsonValue],
+    output_items: dict[int, dict[str, JsonValue]],
+) -> dict[str, JsonValue]:
+    merged = dict(response)
+    if not output_items:
+        return merged
+
+    existing_output = response.get("output")
+    if isinstance(existing_output, list) and existing_output:
+        return merged
+
+    merged["output"] = [item for _, item in sorted(output_items.items())]
+    return merged
 
 
 def _parse_event_error_envelope(payload: dict[str, JsonValue]) -> OpenAIErrorEnvelopeModel:
@@ -622,25 +962,6 @@ def _parse_error_envelope(payload: JsonValue | OpenAIErrorEnvelope) -> OpenAIErr
         return _default_error_envelope()
 
 
-def _openai_validation_error(exc: ValidationError) -> OpenAIErrorEnvelope:
-    error = _openai_invalid_payload_error()
-    if exc.errors():
-        first = exc.errors()[0]
-        loc = first.get("loc", [])
-        if isinstance(loc, (list, tuple)):
-            param = ".".join(str(part) for part in loc if part != "body")
-            if param:
-                error["error"]["param"] = param
-    return error
-
-
-def _openai_invalid_payload_error(param: str | None = None) -> OpenAIErrorEnvelope:
-    error = openai_error("invalid_request_error", "Invalid request payload", error_type="invalid_request_error")
-    if param:
-        error["error"]["param"] = param
-    return error
-
-
 def _openai_invalid_transcription_model_error(model: str) -> OpenAIErrorEnvelope:
     error = openai_error(
         "invalid_request_error",
@@ -658,6 +979,8 @@ def _error_envelope_from_response(error_value: OpenAIError | None) -> OpenAIErro
 
 
 def _status_for_error(error_value: OpenAIError | None) -> int:
-    if error_value and error_value.code == "no_accounts":
+    if error_value and error_value.code == "previous_response_not_found":
+        return 400
+    if error_value and error_value.code in _UNAVAILABLE_SELECTION_ERROR_CODES:
         return 503
     return 502

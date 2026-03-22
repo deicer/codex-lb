@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -12,6 +15,7 @@ from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from anyio import to_thread
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import exc as sa_exc
 from sqlalchemy.engine import Connection
 
 from app.core.config.settings import get_settings
@@ -49,6 +53,29 @@ LEGACY_MIGRATION_ORDER: tuple[str, ...] = (
 
 LEGACY_TO_REVISION: dict[str, str] = {
     migration_name: LEGACY_MIGRATION_TO_NEW_REVISION[migration_name] for migration_name in LEGACY_MIGRATION_ORDER
+}
+
+_BRANCHED_ENFORCEMENT_LEGACY_REVISION = "013_add_api_key_enforcement_fields"
+_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR = OLD_TO_NEW_REVISION_MAP[_BRANCHED_ENFORCEMENT_LEGACY_REVISION]
+_BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS = frozenset(
+    {
+        "20260225_000000_add_dashboard_settings_routing_strategy",
+        "20260228_020000_align_api_key_limit_enum_types",
+        "20260228_030000_add_api_firewall_allowlist",
+        "20260307_000000_add_api_key_enforcement_fields",
+    }
+)
+_MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
+    "usage_history": frozenset({"idx_usage_window_account_latest", "idx_usage_window_account_time"}),
+    "request_logs": frozenset(
+        {
+            "idx_logs_requested_at_id",
+            "idx_logs_requested_at_model_tier",
+            "idx_logs_model_effort_time",
+            "idx_logs_status_error_time",
+        }
+    ),
+    "api_keys": frozenset({"idx_api_keys_name"}),
 }
 
 
@@ -98,6 +125,26 @@ def _required_sqlalchemy_url(config: Config) -> str:
     return sync_database_url
 
 
+@contextmanager
+def _sync_connection(sync_database_url: str) -> Iterator[Connection]:
+    engine = create_engine(sync_database_url, future=True)
+    try:
+        with engine.connect() as connection:
+            yield connection
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def _sync_transaction(sync_database_url: str) -> Iterator[Connection]:
+    engine = create_engine(sync_database_url, future=True)
+    try:
+        with engine.begin() as connection:
+            yield connection
+    finally:
+        engine.dispose()
+
+
 def _read_table_names(connection: Connection) -> set[str]:
     inspector = inspect(connection)
     return set(inspector.get_table_names())
@@ -110,7 +157,18 @@ def _read_legacy_migration_names(connection: Connection) -> set[str]:
 
 
 def _read_current_revisions_from_connection(connection: Connection) -> tuple[str, ...]:
-    rows = connection.execute(text(f"SELECT {_ALEMBIC_VERSION_COLUMN} FROM {_ALEMBIC_VERSION_TABLE}")).fetchall()
+    try:
+        rows = connection.execute(text(f"SELECT {_ALEMBIC_VERSION_COLUMN} FROM {_ALEMBIC_VERSION_TABLE}")).fetchall()
+    except sa_exc.ProgrammingError as exc:
+        # PostgreSQL can still raise UndefinedTable here on a fresh database if
+        # the alembic_version table is absent when startup migration state is
+        # re-read. Treat that the same as "no revision yet".
+        message = str(exc).lower()
+        if _ALEMBIC_VERSION_TABLE in message and (
+            "does not exist" in message or "undefinedtable" in message or "no such table" in message
+        ):
+            return ()
+        raise
     revisions = {str(row[0]) for row in rows if row and row[0]}
     return tuple(sorted(revisions))
 
@@ -146,7 +204,7 @@ def _missing_required_legacy_tables_for_stamp(tables: set[str]) -> tuple[str, ..
 def _bootstrap_legacy_history(config: Config) -> LegacyBootstrapResult:
     sync_database_url = _required_sqlalchemy_url(config)
 
-    with create_engine(sync_database_url, future=True).connect() as connection:
+    with _sync_connection(sync_database_url) as connection:
         tables = _read_table_names(connection)
         if _ALEMBIC_VERSION_TABLE in tables:
             return LegacyBootstrapResult(
@@ -213,7 +271,7 @@ def _bootstrap_legacy_history(config: Config) -> LegacyBootstrapResult:
 
 
 def _read_current_revision(sync_database_url: str) -> str | None:
-    with create_engine(sync_database_url, future=True).connect() as connection:
+    with _sync_connection(sync_database_url) as connection:
         tables = _read_table_names(connection)
         if _ALEMBIC_VERSION_TABLE not in tables:
             return None
@@ -285,7 +343,7 @@ def _ensure_alembic_version_table_capacity_for_connection(connection: Connection
 def _ensure_alembic_version_table_capacity(config: Config) -> None:
     sync_database_url = _required_sqlalchemy_url(config)
     required_length = _max_revision_id_length(config)
-    with create_engine(sync_database_url, future=True).begin() as connection:
+    with _sync_transaction(sync_database_url) as connection:
         _ensure_alembic_version_table_capacity_for_connection(connection, required_length=required_length)
 
 
@@ -333,7 +391,7 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
     sync_database_url = _required_sqlalchemy_url(config)
     known_revisions = _known_revisions(config)
 
-    with create_engine(sync_database_url, future=True).begin() as connection:
+    with _sync_transaction(sync_database_url) as connection:
         tables = _read_table_names(connection)
         if _ALEMBIC_VERSION_TABLE not in tables:
             return ()
@@ -355,7 +413,16 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
                 f"unsupported={','.join(unsupported)}"
             )
 
-        remapped = tuple(sorted({OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}))
+        remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
+
+        if (
+            _BRANCHED_ENFORCEMENT_LEGACY_REVISION in current_revisions
+            and _BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR in remapped_set
+            and remapped_set & _BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS
+        ):
+            remapped_set.discard(_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR)
+
+        remapped = tuple(sorted(remapped_set))
         if remapped == current_revisions:
             return ()
 
@@ -382,7 +449,7 @@ def inspect_migration_state(database_url: str) -> MigrationState:
     sync_database_url = _required_sqlalchemy_url(config)
     head_revision = _head_revision(config)
 
-    with create_engine(sync_database_url, future=True).connect() as connection:
+    with _sync_connection(sync_database_url) as connection:
         tables = _read_table_names(connection)
         has_alembic = _ALEMBIC_VERSION_TABLE in tables
         has_legacy = _LEGACY_MIGRATIONS_TABLE in tables
@@ -403,11 +470,53 @@ def inspect_migration_state(database_url: str) -> MigrationState:
     )
 
 
+def _sqlite_index_names(connection: Connection, table_name: str) -> set[str]:
+    escaped_name = table_name.replace('"', '""')
+    rows = connection.execute(text(f'PRAGMA index_list("{escaped_name}")')).fetchall()
+    return {str(row[1]) for row in rows if len(row) > 1 and row[1] is not None}
+
+
+def _postgresql_index_names(connection: Connection, table_name: str) -> set[str]:
+    rows = connection.execute(
+        text(
+            """
+            SELECT indexname
+            FROM pg_indexes
+            WHERE schemaname = ANY (current_schemas(false))
+              AND tablename = :table_name
+            """
+        ),
+        {"table_name": table_name},
+    ).fetchall()
+    return {str(row[0]) for row in rows if row and row[0] is not None}
+
+
+def _read_index_names_for_drift(connection: Connection, table_name: str) -> set[str]:
+    if connection.dialect.name == "sqlite":
+        return _sqlite_index_names(connection, table_name)
+    if connection.dialect.name == "postgresql":
+        return _postgresql_index_names(connection, table_name)
+
+    inspector = inspect(connection)
+    if not inspector.has_table(table_name):
+        return set()
+    return {str(index["name"]) for index in inspector.get_indexes(table_name) if index.get("name") is not None}
+
+
+def _manual_schema_drift_diffs(connection: Connection) -> tuple[str, ...]:
+    diffs: list[str] = []
+    for table_name, required_indexes in _MANUAL_DRIFT_INDEX_REQUIREMENTS.items():
+        existing_indexes = _read_index_names_for_drift(connection, table_name)
+        for index_name in sorted(required_indexes - existing_indexes):
+            diffs.append(repr(("missing_index", table_name, index_name)))
+    return tuple(diffs)
+
+
 def check_schema_drift(database_url: str) -> tuple[str, ...]:
     config = _build_alembic_config(database_url)
     sync_database_url = _required_sqlalchemy_url(config)
 
-    with create_engine(sync_database_url, future=True).connect() as connection:
+    with _sync_connection(sync_database_url) as connection:
         migration_context = MigrationContext.configure(
             connection=connection,
             opts={
@@ -416,9 +525,19 @@ def check_schema_drift(database_url: str) -> tuple[str, ...]:
                 "compare_server_default": True,
             },
         )
-        diffs = compare_metadata(migration_context, Base.metadata)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Skipped unsupported reflection of expression-based index .*",
+            )
+            warnings.filterwarnings(
+                "ignore",
+                message=r"autogenerate skipping metadata-specified expression-based index .*",
+            )
+            diffs = compare_metadata(migration_context, Base.metadata)
+        manual_diffs = _manual_schema_drift_diffs(connection)
 
-    return tuple(repr(diff) for diff in diffs)
+    return tuple(repr(diff) for diff in diffs) + manual_diffs
 
 
 def run_upgrade(

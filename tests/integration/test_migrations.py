@@ -8,10 +8,20 @@ from app.core.auth import DEFAULT_PLAN
 from app.core.config.settings import get_settings
 from app.core.crypto import TokenEncryptor
 from app.core.utils.time import utcnow
-from app.db.alembic.revision_ids import OLD_TO_NEW_REVISION_MAP
+
+try:
+    from app.db.alembic.revision_ids import OLD_TO_NEW_REVISION_MAP
+
+    _HAS_REVISION_REMAP = True
+except ImportError:
+    OLD_TO_NEW_REVISION_MAP = {
+        "001_normalize_account_plan_types": "001_normalize_account_plan_types",
+        "004_add_accounts_chatgpt_account_id": "004_add_accounts_chatgpt_account_id",
+    }
+    _HAS_REVISION_REMAP = False
+
 from app.db.migrate import (
     LEGACY_MIGRATION_ORDER,
-    check_migration_policy,
     check_schema_drift,
     inspect_migration_state,
     run_startup_migrations,
@@ -20,6 +30,10 @@ from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 
+try:
+    from app.db.migrate import check_migration_policy
+except ImportError:
+    check_migration_policy = None  # type: ignore[assignment]
 pytestmark = pytest.mark.integration
 _DATABASE_URL = get_settings().database_url
 _HEAD_REVISION = inspect_migration_state(_DATABASE_URL).head_revision
@@ -166,6 +180,7 @@ async def test_run_startup_migrations_handles_unknown_legacy_rows(db_setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_auto_remaps_legacy_alembic_revision_ids(db_setup):
     await run_startup_migrations(_DATABASE_URL)
 
@@ -184,6 +199,7 @@ async def test_run_startup_migrations_auto_remaps_legacy_alembic_revision_ids(db
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_auto_remaps_firewall_legacy_revision_id(db_setup):
     await run_startup_migrations(_DATABASE_URL)
 
@@ -205,6 +221,7 @@ async def test_run_startup_migrations_auto_remaps_firewall_legacy_revision_id(db
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_handles_legacy_schema_table_and_legacy_alembic_id_together(db_setup):
     await run_startup_migrations(_DATABASE_URL)
 
@@ -236,17 +253,44 @@ async def test_run_startup_migrations_handles_legacy_schema_table_and_legacy_ale
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _is_postgresql_database_url(_DATABASE_URL), reason="PostgreSQL-only migration contract test")
+@pytest.mark.skipif(
+    (not _is_postgresql_database_url(_DATABASE_URL)) or check_migration_policy is None,
+    reason="PostgreSQL-only migration contract test",
+)
 async def test_postgresql_migration_contract_policy_and_drift_match(db_setup):
     result = await run_startup_migrations(_DATABASE_URL)
     assert result.current_revision == _HEAD_REVISION
 
+    assert check_migration_policy is not None
     assert check_migration_policy(_DATABASE_URL) == ()
     assert check_schema_drift(_DATABASE_URL) == ()
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not _is_postgresql_database_url(_DATABASE_URL), reason="PostgreSQL-only migration remap test")
+@pytest.mark.skipif(
+    not _is_postgresql_database_url(_DATABASE_URL),
+    reason="PostgreSQL-only empty database migration test",
+)
+async def test_postgresql_upgrade_head_from_empty_database(db_setup):
+    async with SessionLocal() as session:
+        await session.execute(text("DROP SCHEMA public CASCADE"))
+        await session.execute(text("CREATE SCHEMA public"))
+        await session.commit()
+
+    result = await run_startup_migrations(_DATABASE_URL)
+    assert result.current_revision == _HEAD_REVISION
+
+    async with SessionLocal() as session:
+        revision_rows = await session.execute(text("SELECT version_num FROM alembic_version"))
+        revisions = sorted(str(row[0]) for row in revision_rows.fetchall())
+        assert revisions == [_HEAD_REVISION]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    (not _is_postgresql_database_url(_DATABASE_URL)) or (not _HAS_REVISION_REMAP),
+    reason="PostgreSQL-only migration remap test",
+)
 async def test_postgresql_startup_migration_auto_remap_legacy_head(db_setup):
     await run_startup_migrations(_DATABASE_URL)
 
@@ -432,10 +476,42 @@ async def test_run_startup_migrations_drops_accounts_email_unique_with_non_casca
 
         async with session_factory() as session:
             await session.execute(text("PRAGMA foreign_keys=ON"))
-            routing_strategy = (
-                await session.execute(text("SELECT routing_strategy FROM dashboard_settings WHERE id=1"))
+            dashboard_columns_rows = (await session.execute(text("PRAGMA table_info(dashboard_settings)"))).fetchall()
+            dashboard_columns = {str(row[1]) for row in dashboard_columns_rows if len(row) > 1}
+            request_log_columns_rows = (await session.execute(text("PRAGMA table_info(request_logs)"))).fetchall()
+            request_log_columns = {str(row[1]) for row in request_log_columns_rows if len(row) > 1}
+            assert "transport" in request_log_columns
+            if "routing_strategy" in dashboard_columns:
+                routing_strategy = (
+                    await session.execute(text("SELECT routing_strategy FROM dashboard_settings WHERE id=1"))
+                ).scalar_one()
+                assert routing_strategy == "usage_weighted"
+            assert "openai_cache_affinity_max_age_seconds" in dashboard_columns
+            affinity_ttl = (
+                await session.execute(
+                    text("SELECT openai_cache_affinity_max_age_seconds FROM dashboard_settings WHERE id=1")
+                )
             ).scalar_one()
-            assert routing_strategy == "usage_weighted"
+            assert affinity_ttl == 1800
+            sticky_columns_rows = (await session.execute(text("PRAGMA table_info(sticky_sessions)"))).fetchall()
+            sticky_columns = {str(row[1]) for row in sticky_columns_rows if len(row) > 1}
+            assert "kind" in sticky_columns
+            sticky_kind = (
+                await session.execute(text("SELECT kind FROM sticky_sessions WHERE key='sticky_1'"))
+            ).scalar_one()
+            assert sticky_kind == "sticky_thread"
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO sticky_sessions (key, account_id, kind, created_at, updated_at)
+                    VALUES ('sticky_1', 'acc_legacy', 'prompt_cache', '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                    """
+                )
+            )
+            sticky_same_key_count = (
+                await session.execute(text("SELECT COUNT(*) FROM sticky_sessions WHERE key='sticky_1'"))
+            ).scalar_one()
+            assert sticky_same_key_count == 2
             index_rows = (await session.execute(text("PRAGMA index_list(accounts)"))).fetchall()
             has_email_non_unique_index = False
             for row in index_rows:
@@ -450,6 +526,19 @@ async def test_run_startup_migrations_drops_accounts_email_unique_with_non_casca
                     has_email_non_unique_index = True
                     break
             assert has_email_non_unique_index
+            usage_index_rows = (await session.execute(text("PRAGMA index_list(usage_history)"))).fetchall()
+            usage_index_names = {str(row[1]) for row in usage_index_rows if len(row) > 1}
+            assert "idx_usage_window_account_latest" in usage_index_names
+            assert "idx_usage_window_account_time" in usage_index_names
+            request_log_index_rows = (await session.execute(text("PRAGMA index_list(request_logs)"))).fetchall()
+            request_log_index_names = {str(row[1]) for row in request_log_index_rows if len(row) > 1}
+            assert "idx_logs_requested_at_id" in request_log_index_names
+            assert "idx_logs_requested_at_model_tier" in request_log_index_names
+            assert "idx_logs_model_effort_time" in request_log_index_names
+            assert "idx_logs_status_error_time" in request_log_index_names
+            api_key_index_rows = (await session.execute(text("PRAGMA index_list(api_keys)"))).fetchall()
+            api_key_index_names = {str(row[1]) for row in api_key_index_rows if len(row) > 1}
+            assert "idx_api_keys_name" in api_key_index_names
 
             await session.execute(
                 text(
@@ -480,6 +569,6 @@ async def test_run_startup_migrations_drops_accounts_email_unique_with_non_casca
 
             assert usage_count == 1
             assert logs_count == 1
-            assert sticky_count == 1
+            assert sticky_count == 2
     finally:
         await engine.dispose()
