@@ -14,6 +14,8 @@ PERMANENT_FAILURE_CODES = {
     "refresh_token_invalidated": "Refresh token was revoked - re-login required",
     "account_suspended": "Account has been suspended",
     "account_deleted": "Account has been deleted",
+    "account_deactivated": "Account has been deactivated",
+    "account_disabled": "Account has been disabled",
 }
 
 SECONDS_PER_DAY = 60 * 60 * 24
